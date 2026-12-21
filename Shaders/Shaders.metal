@@ -280,6 +280,28 @@ kernel void metalfg_block_motion_estimation(uint2 gid [[thread_position_in_grid]
 }
 
 // ============================================================================
+// Compute Kernel 1b: Quarter-Resolution Motion Frame (Thermal Guard Lite)
+// Box-filters each 4x4 block of the game frame into one texel (4 bilinear taps, each the
+// exact mean of a 2x2 quad). Motion estimation then searches a 1/16-size frame that stays
+// in GPU cache instead of scattering ~2M taps over two full-resolution frames.
+// ============================================================================
+kernel void metalfg_downsample_quarter(uint2 gid [[thread_position_in_grid]],
+                                       texture2d<float, access::sample> src [[texture(MetalFGDownsampleTextureSource)]],
+                                       texture2d<float, access::write> dst [[texture(MetalFGDownsampleTextureDest)]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) {
+        return;
+    }
+    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);
+    float2 invSize = 1.0f / float2(src.get_width(), src.get_height());
+    float2 base = float2(gid) * 4.0f;
+    float4 c = src.sample(s, (base + float2(1.0f, 1.0f)) * invSize)
+             + src.sample(s, (base + float2(3.0f, 1.0f)) * invSize)
+             + src.sample(s, (base + float2(1.0f, 3.0f)) * invSize)
+             + src.sample(s, (base + float2(3.0f, 3.0f)) * invSize);
+    dst.write(c * 0.25f, gid);
+}
+
+// ============================================================================
 // Compute Kernel 2: SMFG 1.1 Outlier Removal + Flat-Region Fill + Fluid Edge Filter
 // Implements msm_fg.h FillMain + EdgeMain (Round 39 fluid + SMFG 1.1 alone_near)
 // Writes float4(smoothedMV.x, smoothedMV.y, sure, edgeSpread)

@@ -809,10 +809,10 @@ static const double kMFGGuardMaxHold = 30.0;
             
             NSLog(@"[MetalFG] Performance: Native: %.1f FPS | Synthetic: %.1f FPS | Total: %.1f FPS",
                   nativeFps, syntheticFps, nativeFps + syntheticFps);
-            NSLog(@"[MetalFG][Thermal] t=%d:%02d state=%@ lpm=%d displayHz=%.1f sysMax=%ld | gameGapMax=%.1fms hitches=%u | FG=%d mode=%@ gpuS avg=%.2f max=%.2f (n=%u) [cache=%.2f me=%.2f warp=%.2f] gpuN avg=%.2f max=%.2f | waitMax=%.1fms lagMax=%.1fms skipN=%u",
+            NSLog(@"[MetalFG][Thermal] t=%d:%02d state=%@ lpm=%d displayHz=%.1f sysMax=%ld | gameGapMax=%.1fms hitches=%u | FG=%d mode=%@ gpuS avg=%.2f max=%.2f (n=%u) gpuN avg=%.2f max=%.2f | waitMax=%.1fms lagMax=%.1fms skipN=%u",
                   (int)(elapsed / 60.0), (int)fmod(elapsed, 60.0), MFGThermalStateName(thermal), lowPower,
                   displayHz, (long)systemMaxFps, gameGapMaxMs, gameHitches, enabled, guardMode,
-                  gpu.synthAvgMs, gpu.synthMaxMs, gpu.synthCount, gpu.cacheAvgMs, gpu.motionAvgMs, gpu.warpAvgMs,
+                  gpu.synthAvgMs, gpu.synthMaxMs, gpu.synthCount,
                   gpu.nativeAvgMs, gpu.nativeMaxMs,
                   waitMaxMs, lagMaxMs, skippedN);
         }

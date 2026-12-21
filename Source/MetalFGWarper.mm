@@ -118,8 +118,8 @@ static inline void MFGTrackPresentation(id<CAMetalDrawable> drawable, MFGPresent
 // When the SoC throttles, this grows and competes with the game's own rendering.
 // ============================================================================
 // Two independent consumers (HUD once per second, Thermal Guard every 250ms) so neither resets the other.
-// Synthetic/Native match MFGPresentKind; Cache/Motion/Warp break S down per pass (separate command buffers).
-enum { MFGGpuPassSynthetic = 0, MFGGpuPassNative = 1, MFGGpuPassCache, MFGGpuPassMotion, MFGGpuPassWarp, MFGGpuPassCount };
+// Indices match MFGPresentKind.
+enum { MFGGpuPassSynthetic = 0, MFGGpuPassNative = 1, MFGGpuPassCount };
 static os_unfair_lock gGpuLock = OS_UNFAIR_LOCK_INIT;
 static double gGpuSum[kMetalFGGpuStatsConsumerCount][MFGGpuPassCount] = {};
 static double gGpuMax[kMetalFGGpuStatsConsumerCount][MFGGpuPassCount] = {};
@@ -152,10 +152,6 @@ extern "C" void MetalFGConsumeGpuStats(MetalFGGpuStats *outStats, MetalFGGpuStat
     outStats->nativeAvgMs = n ? gGpuSum[c][MFGGpuPassNative] / n : 0.0;
     outStats->synthMaxMs = gGpuMax[c][MFGGpuPassSynthetic];
     outStats->nativeMaxMs = gGpuMax[c][MFGGpuPassNative];
-    unsigned cc = gGpuCount[c][MFGGpuPassCache], mc = gGpuCount[c][MFGGpuPassMotion], wc = gGpuCount[c][MFGGpuPassWarp];
-    outStats->cacheAvgMs = cc ? gGpuSum[c][MFGGpuPassCache] / cc : 0.0;
-    outStats->motionAvgMs = mc ? gGpuSum[c][MFGGpuPassMotion] / mc : 0.0;
-    outStats->warpAvgMs = wc ? gGpuSum[c][MFGGpuPassWarp] / wc : 0.0;
     for (int k = 0; k < MFGGpuPassCount; k++) {
         gGpuSum[c][k] = 0.0;
         gGpuMax[c][k] = 0.0;
@@ -370,6 +366,20 @@ static NSString * const kEmbeddedMetalSource = @""
 "    motionVectors.write(float4(bestVector, bestError, sure), gid);\n"
 "}\n"
 "\n"
+"kernel void metalfg_downsample_quarter(uint2 gid [[thread_position_in_grid]],\n"
+"                                       texture2d<float, access::sample> src [[texture(0)]],\n"
+"                                       texture2d<float, access::write> dst [[texture(1)]]) {\n"
+"    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
+"    constexpr sampler s(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+"    float2 invSize = 1.0f / float2(src.get_width(), src.get_height());\n"
+"    float2 base = float2(gid) * 4.0f;\n"
+"    float4 c = src.sample(s, (base + float2(1.0f, 1.0f)) * invSize)\n"
+"             + src.sample(s, (base + float2(3.0f, 1.0f)) * invSize)\n"
+"             + src.sample(s, (base + float2(1.0f, 3.0f)) * invSize)\n"
+"             + src.sample(s, (base + float2(3.0f, 3.0f)) * invSize);\n"
+"    dst.write(c * 0.25f, gid);\n"
+"}\n"
+"\n"
 "kernel void metalfg_motion_median_filter(uint2 gid [[thread_position_in_grid]],\n"
 "                                        texture2d<float, access::read> inVectors [[texture(0)]],\n"
 "                                        texture2d<float, access::write> outVectors [[texture(1)]]) {\n"
@@ -560,10 +570,15 @@ static const MetalFGVertex kQuadVertices[6] = {
     id<MTLRenderPipelineState> _pipelineState;
     id<MTLComputePipelineState> _bmePipelineState;
     id<MTLComputePipelineState> _medianPipelineState;
+    id<MTLComputePipelineState> _downsamplePipelineState;
     id<MTLBuffer> _vertexBuffer;
     
     // Double-buffered intermediate textures to prevent race conditions with swapchain recycling
     id<MTLTexture> _cachedTextures[2];
+    // Thermal Guard Lite: quarter-resolution copy of each cached frame for motion estimation.
+    // _quarterValid[i] says _quarterTextures[i] holds the frame currently in _cachedTextures[i].
+    id<MTLTexture> _quarterTextures[2];
+    BOOL _quarterValid[2];
     id<MTLTexture> _motionVectorTexture;
     id<MTLTexture> _smoothedMotionVectorTexture;
     NSInteger _activeReadIndex;
@@ -664,6 +679,7 @@ static const MetalFGVertex kQuadVertices[6] = {
     id<MTLFunction> fragmentFunc = [library newFunctionWithName:@"metalfg_fragment"];
     id<MTLFunction> bmeFunc = [library newFunctionWithName:@"metalfg_block_motion_estimation"];
     id<MTLFunction> medianFunc = [library newFunctionWithName:@"metalfg_motion_median_filter"];
+    id<MTLFunction> downsampleFunc = [library newFunctionWithName:@"metalfg_downsample_quarter"];
     
     if (!vertexFunc || !fragmentFunc) {
         NSLog(@"[MetalFG] Error: Shader entry points not found in library.");
@@ -697,6 +713,14 @@ static const MetalFGVertex kQuadVertices[6] = {
         }
     }
     
+    // Optional: without it Lite simply keeps full-resolution motion estimation
+    if (downsampleFunc) {
+        _downsamplePipelineState = [_device newComputePipelineStateWithFunction:downsampleFunc error:&error];
+        if (_downsamplePipelineState) {
+            NSLog(@"[MetalFG] Quarter-resolution motion frame pipeline created successfully.");
+        }
+    }
+    
     return YES;
 }
 
@@ -725,6 +749,19 @@ static const MetalFGVertex kQuadVertices[6] = {
         for (int i = 0; i < 2; i++) {
             _cachedTextures[i] = [_device newTextureWithDescriptor:desc];
             _cachedTextures[i].label = [NSString stringWithFormat:@"com.metalfg.cacheTexture.%d", i];
+        }
+        
+        // RGBA16Float keeps EDR values intact whatever the game's pixel format is (~1.8 MB each at 2778x1284)
+        MTLTextureDescriptor *qDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                          width:(sourceTexture.width + 3) / 4
+                                                                                         height:(sourceTexture.height + 3) / 4
+                                                                                      mipmapped:NO];
+        qDesc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        qDesc.storageMode = MTLStorageModePrivate;
+        for (int i = 0; i < 2; i++) {
+            _quarterTextures[i] = [_device newTextureWithDescriptor:qDesc];
+            _quarterTextures[i].label = [NSString stringWithFormat:@"com.metalfg.quarterTexture.%d", i];
+            _quarterValid[i] = NO;
         }
         _hasValidBaseFrame = NO;
         _activeReadIndex = 0;
@@ -835,6 +872,7 @@ static const MetalFGVertex kQuadVertices[6] = {
         os_unfair_lock_lock(&strongSelf->_textureLock);
         strongSelf->_activeReadIndex = writeIdx;
         strongSelf->_activeWriteIndex = (writeIdx == 0 ? 1 : 0);
+        strongSelf->_quarterValid[writeIdx] = NO;
         strongSelf->_hasValidBaseFrame = YES;
         os_unfair_lock_unlock(&strongSelf->_textureLock);
     }];
@@ -965,6 +1003,7 @@ static const MetalFGVertex kQuadVertices[6] = {
             os_unfair_lock_lock(&strongSelf->_textureLock);
             strongSelf->_activeReadIndex = writeIdx;
             strongSelf->_activeWriteIndex = (writeIdx == 0 ? 1 : 0);
+            strongSelf->_quarterValid[writeIdx] = NO;
             strongSelf->_hasValidBaseFrame = YES;
             os_unfair_lock_unlock(&strongSelf->_textureLock);
         }];
@@ -1066,6 +1105,7 @@ static const MetalFGVertex kQuadVertices[6] = {
             os_unfair_lock_lock(&strongSelf->_textureLock);
             strongSelf->_activeReadIndex = writeIdx;
             strongSelf->_activeWriteIndex = (writeIdx == 0 ? 1 : 0);
+            strongSelf->_quarterValid[writeIdx] = NO;
             strongSelf->_hasValidBaseFrame = YES;
             os_unfair_lock_unlock(&strongSelf->_textureLock);
         }
@@ -1083,6 +1123,24 @@ static const MetalFGVertex kQuadVertices[6] = {
     if (outSerial) *outSerial = 0;
     if (!drawable) return NO;
     return [self processSourceTexture:drawable.texture outputDrawable:drawable frameSerial:outSerial];
+}
+
+// Thermal Guard Lite: encodes sourceTexture's quarter-resolution motion frame into dst.
+- (BOOL)encodeQuarterFrameFrom:(id<MTLTexture>)sourceTexture
+                            to:(id<MTLTexture>)dst
+                      pipeline:(id<MTLComputePipelineState>)pipeline
+                      inBuffer:(id<MTLCommandBuffer>)cmdBuffer {
+    if (!pipeline || !dst) return NO;
+    id<MTLComputeCommandEncoder> comp = [cmdBuffer computeCommandEncoder];
+    comp.label = @"com.metalfg.quarterMotionFrame";
+    [comp setComputePipelineState:pipeline];
+    [comp setTexture:sourceTexture atIndex:MetalFGDownsampleTextureSource];
+    [comp setTexture:dst atIndex:MetalFGDownsampleTextureDest];
+    MTLSize threadsPerGroup = MTLSizeMake(16, 16, 1);
+    MTLSize threadgroups = MTLSizeMake((dst.width + 15) / 16, (dst.height + 15) / 16, 1);
+    [comp dispatchThreadgroups:threadgroups threadsPerThreadgroup:threadsPerGroup];
+    [comp endEncoding];
+    return YES;
 }
 
 - (BOOL)processSourceTexture:(id<MTLTexture>)sourceTexture
@@ -1113,9 +1171,13 @@ static const MetalFGVertex kQuadVertices[6] = {
     id<MTLComputePipelineState> medianPipeline = _medianPipelineState;
     id<MTLRenderPipelineState> warpPipeline = _pipelineState;
     id<MTLBuffer> vertexBuffer = _vertexBuffer;
+    id<MTLComputePipelineState> quarterPipeline = _downsamplePipelineState;
+    id<MTLTexture> quarterDest = _quarterTextures[writeIdx];
+    id<MTLTexture> quarterPrev = _quarterValid[readIdx] ? _quarterTextures[readIdx] : nil;
     os_unfair_lock_unlock(&_textureLock);
     
     if (!destTexture) return NO;
+    BOOL lite = self.liteMode;
     
     os_unfair_lock_lock(&_presentLock);
     
@@ -1135,26 +1197,24 @@ static const MetalFGVertex kQuadVertices[6] = {
         destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
     
+    // Lite: also keep Frame N at quarter resolution (it becomes the next pair's previous motion frame)
+    BOOL quarterWritten = lite && [self encodeQuarterFrameFrom:sourceTexture
+                                                            to:quarterDest
+                                                      pipeline:quarterPipeline
+                                                      inBuffer:cmdBuffer];
+    // Both frames of the pair must be quarter-resolution; the first Lite frame after Full uses full resolution
+    BOOL quarterMotion = quarterWritten && quarterPrev;
+    
     BOOL didInterpolate = NO;
-    id<MTLCommandBuffer> cacheBuffer = nil;
     
     if (hasPrevFrame && prevTexture && bmePipeline && rawMVTexture && warpPipeline) {
-        // Per-pass GPU timing (thermal research): cache copy, motion estimation and warp each run in
-        // their own command buffer. Same queue, committed in order, so execution order is unchanged.
-        cacheBuffer = cmdBuffer;
-        [cacheBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-            MFGRecordGpuTime(buffer, MFGGpuPassCache);
-        }];
-        [cacheBuffer commit];
-        cmdBuffer = [_commandQueue commandBuffer];
-        cmdBuffer.label = @"com.metalfg.motionEstimation";
-        
         // Pass 2: Coarse-to-Fine Block Motion Estimation between Frame N-1 and Frame N
+        // (normalized UVs, so the same kernel runs on full- or quarter-resolution frames)
         id<MTLComputeCommandEncoder> comp = [cmdBuffer computeCommandEncoder];
         comp.label = @"com.metalfg.bmePass";
         [comp setComputePipelineState:bmePipeline];
-        [comp setTexture:prevTexture atIndex:MetalFGBMETexturePrev];
-        [comp setTexture:destTexture atIndex:MetalFGBMETextureCurr];
+        [comp setTexture:(quarterMotion ? quarterPrev : prevTexture) atIndex:MetalFGBMETexturePrev];
+        [comp setTexture:(quarterMotion ? quarterDest : destTexture) atIndex:MetalFGBMETextureCurr];
         [comp setTexture:rawMVTexture atIndex:MetalFGBMETextureMotionVectors];
         [comp setTexture:(smoothMVTexture ? smoothMVTexture : rawMVTexture) atIndex:MetalFGBMETexturePrevMotionVectors];
         
@@ -1185,13 +1245,6 @@ static const MetalFGVertex kQuadVertices[6] = {
             mvToUse = smoothMVTexture;
         }
         
-        [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-            MFGRecordGpuTime(buffer, MFGGpuPassMotion);
-        }];
-        [cmdBuffer commit];
-        cmdBuffer = [_commandQueue commandBuffer];
-        cmdBuffer.label = @"com.metalfg.warp";
-        
         // Pass 3: True Midpoint Interpolation Render Pass (S_{N-0.5}) into drawable
         MTLRenderPassDescriptor *passDesc = [MTLRenderPassDescriptor renderPassDescriptor];
         passDesc.colorAttachments[0].texture = outputTexture;
@@ -1210,7 +1263,7 @@ static const MetalFGVertex kQuadVertices[6] = {
         warpUniforms.disocclusionThreshold = self.disocclusionThreshold;
         warpUniforms.motionDeadzone = self.motionDeadzone;
         warpUniforms.debugTint = self.debugTintEnabled ? 1.0f : 0.0f;
-        warpUniforms.liteMode = self.liteMode ? 1.0f : 0.0f;
+        warpUniforms.liteMode = lite ? 1.0f : 0.0f;
         [enc setFragmentBytes:&warpUniforms length:sizeof(warpUniforms) atIndex:MetalFGBufferIndexWarpUniforms];
         
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
@@ -1249,6 +1302,7 @@ static const MetalFGVertex kQuadVertices[6] = {
     _activeReadIndex = writeIdx;
     _activeWriteIndex = (writeIdx == 0 ? 1 : 0);
     _hasValidBaseFrame = YES;
+    _quarterValid[writeIdx] = quarterWritten;
     uint64_t serial = ++_frameSerial;
     os_unfair_lock_unlock(&_textureLock);
     if (outSerial) *outSerial = serial;
@@ -1256,11 +1310,7 @@ static const MetalFGVertex kQuadVertices[6] = {
     __weak MetalFGWarper *weakSelf = self;
     [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         if (didInterpolate) {
-            MFGRecordGpuTime(buffer, MFGGpuPassWarp);
-            // S = span from the cache copy's start to the warp's end (comparable to the old single-buffer S)
-            if (buffer.status == MTLCommandBufferStatusCompleted && cacheBuffer.status == MTLCommandBufferStatusCompleted) {
-                MFGRecordGpuMs((buffer.GPUEndTime - cacheBuffer.GPUStartTime) * 1000.0, MFGGpuPassSynthetic);
-            }
+            MFGRecordGpuTime(buffer, MFGGpuPassSynthetic);
         }
         MetalFGWarper *strongSelf = weakSelf;
         if (strongSelf) {
@@ -1283,6 +1333,8 @@ static const MetalFGVertex kQuadVertices[6] = {
     os_unfair_lock_lock(&_textureLock);
     NSInteger writeIdx = _activeWriteIndex;
     id<MTLTexture> destTexture = _cachedTextures[writeIdx];
+    id<MTLTexture> quarterDest = _quarterTextures[writeIdx];
+    id<MTLComputePipelineState> quarterPipeline = _downsamplePipelineState;
     os_unfair_lock_unlock(&_textureLock);
     
     if (!destTexture ||
@@ -1309,10 +1361,17 @@ static const MetalFGVertex kQuadVertices[6] = {
         destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
     
+    // Keep Lite's quarter-resolution chain intact so the next S_{N+0.5} can still use it
+    BOOL quarterWritten = self.liteMode && [self encodeQuarterFrameFrom:sourceTexture
+                                                                     to:quarterDest
+                                                               pipeline:quarterPipeline
+                                                               inBuffer:cmdBuffer];
+    
     os_unfair_lock_lock(&_textureLock);
     _activeReadIndex = writeIdx;
     _activeWriteIndex = (writeIdx == 0 ? 1 : 0);
     _hasValidBaseFrame = YES;
+    _quarterValid[writeIdx] = quarterWritten;
     uint64_t serial = ++_frameSerial;
     os_unfair_lock_unlock(&_textureLock);
     if (outSerial) *outSerial = serial;

@@ -56,7 +56,11 @@ enum MetalFGTextureIndices {
     
     // Median Filter Compute Kernel Texture Indices
     MetalFGSmoothTextureInput = 0,
-    MetalFGSmoothTextureOutput = 1
+    MetalFGSmoothTextureOutput = 1,
+    
+    // Quarter-Resolution Downsample Kernel Texture Indices (Thermal Guard Lite motion frames)
+    MetalFGDownsampleTextureSource = 0,
+    MetalFGDownsampleTextureDest = 1
 };
 
 #endif /* ShaderTypes_h */

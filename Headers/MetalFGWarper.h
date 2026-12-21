@@ -12,8 +12,6 @@ typedef struct {
     double synthAvgMs, synthMaxMs;
     double nativeAvgMs, nativeMaxMs;
     unsigned synthCount, nativeCount;
-    // Per-pass breakdown of S (GPU execution time of each pass's own command buffer)
-    double cacheAvgMs, motionAvgMs, warpAvgMs;
 } MetalFGGpuStats;
 
 typedef NS_ENUM(int, MetalFGGpuStatsConsumer) {
@@ -43,7 +41,8 @@ void MetalFGConsumeGpuStats(MetalFGGpuStats *outStats, MetalFGGpuStatsConsumer c
 @property (nonatomic, assign) float uiSensitivity;           // Default 0.035 (static UI threshold)
 @property (nonatomic, assign) float motionDeadzone;          // Default 0.0004 (velocity cutoff)
 @property (nonatomic, assign) BOOL debugTintEnabled;
-// Thermal Guard: lighter S_{N-0.5} warp (no sharpening / per-pixel edge re-search) while the GPU is saturated
+// Thermal Guard Lite: lighter S_{N-0.5} warp (no sharpening / per-pixel edge re-search) and motion
+// estimation on quarter-resolution frames while the GPU is saturated
 @property (atomic, assign) BOOL liteMode;
 
 // Lifecycle
