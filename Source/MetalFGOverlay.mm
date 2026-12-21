@@ -106,6 +106,7 @@
     UISlider *_deadzoneSlider;
     UILabel *_deadzoneValLabel;
     UISwitch *_debugSwitch;
+    UISwitch *_guardSwitch;
 }
 
 @property (nonatomic, copy) void (^onClose)(void);
@@ -281,27 +282,46 @@
         [content addSubview:_deadzoneSlider];
         
         // --- Row 5: Debug Visualizer Switch ---
-        UILabel *dbgTitle = [[UILabel alloc] initWithFrame:CGRectMake(16, 304, 210, 16)];
+        UILabel *dbgTitle = [[UILabel alloc] initWithFrame:CGRectMake(16, 300, 210, 16)];
         dbgTitle.text = @"🟢 Debug Visualizer (Emerald Glow)";
         dbgTitle.textColor = [UIColor whiteColor];
         dbgTitle.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
         [content addSubview:dbgTitle];
         
-        UILabel *dbgSub = [[UILabel alloc] initWithFrame:CGRectMake(16, 320, 210, 11)];
+        UILabel *dbgSub = [[UILabel alloc] initWithFrame:CGRectMake(16, 316, 210, 11)];
         dbgSub.text = @"Tints synthetic frames to visually verify 120Hz flow";
         dbgSub.textColor = [UIColor colorWithWhite:0.6 alpha:1.0];
         dbgSub.font = [UIFont systemFontOfSize:9.0 weight:UIFontWeightRegular];
         [content addSubview:dbgSub];
         
-        _debugSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(self.bounds.size.width - 66, 302, 50, 31)];
+        _debugSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(self.bounds.size.width - 66, 298, 50, 31)];
         _debugSwitch.onTintColor = [UIColor colorWithRed:0.20 green:0.85 blue:0.45 alpha:1.0];
         _debugSwitch.transform = CGAffineTransformMakeScale(0.80, 0.80);
         [_debugSwitch addTarget:self action:@selector(handleDebugSwitchChange:) forControlEvents:UIControlEventValueChanged];
         [content addSubview:_debugSwitch];
         
+        // --- Row 6: Thermal Guard Switch ---
+        UILabel *guardTitle = [[UILabel alloc] initWithFrame:CGRectMake(16, 334, 210, 16)];
+        guardTitle.text = @"🛡 Thermal Guard";
+        guardTitle.textColor = [UIColor whiteColor];
+        guardTitle.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+        [content addSubview:guardTitle];
+        
+        UILabel *guardSub = [[UILabel alloc] initWithFrame:CGRectMake(16, 350, 210, 11)];
+        guardSub.text = @"Lightens generation when the GPU is overloaded";
+        guardSub.textColor = [UIColor colorWithWhite:0.6 alpha:1.0];
+        guardSub.font = [UIFont systemFontOfSize:9.0 weight:UIFontWeightRegular];
+        [content addSubview:guardSub];
+        
+        _guardSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(self.bounds.size.width - 66, 332, 50, 31)];
+        _guardSwitch.onTintColor = [UIColor colorWithRed:0.20 green:0.85 blue:0.45 alpha:1.0];
+        _guardSwitch.transform = CGAffineTransformMakeScale(0.80, 0.80);
+        [_guardSwitch addTarget:self action:@selector(handleGuardSwitchChange:) forControlEvents:UIControlEventValueChanged];
+        [content addSubview:_guardSwitch];
+        
         // --- Done Button ---
         UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-        doneBtn.frame = CGRectMake(16, 342, w, 34);
+        doneBtn.frame = CGRectMake(16, 370, w, 32);
         doneBtn.backgroundColor = [UIColor colorWithRed:0.20 green:0.85 blue:0.45 alpha:0.22];
         doneBtn.layer.cornerRadius = 10.0;
         doneBtn.layer.borderWidth = 1.0;
@@ -354,6 +374,7 @@
     _deadzoneValLabel.text = [NSString stringWithFormat:@"%.4f", sync.motionDeadzone];
     
     _debugSwitch.on = sync.debugTint;
+    _guardSwitch.on = sync.thermalGuard;
 }
 
 - (void)handlePresetChange:(UISegmentedControl *)sender {
@@ -406,6 +427,10 @@
     sync.debugTint = sender.isOn;
 }
 
+- (void)handleGuardSwitchChange:(UISwitch *)sender {
+    [MetalFGSynchronizer sharedSynchronizer].thermalGuard = sender.isOn;
+}
+
 - (void)handleClose {
     if (self.onClose) {
         self.onClose();
@@ -418,6 +443,8 @@
 // On-Screen Floating Pill Badge with Integrated Tuning Controls
 // ============================================================================
 static const CGFloat kMFGPillWidth = 260.0;
+static const CGFloat kMFGTuningWidth = 320.0;
+static const CGFloat kMFGTuningHeight = 412.0;
 static const CGFloat kMFGPillHeight = 84.0;
 
 @interface MetalFGOverlay () {
@@ -625,7 +652,7 @@ static const CGFloat kMFGPillHeight = 84.0;
     }
     
     if (!_tuningView) {
-        _tuningView = [[MetalFGTuningView alloc] initWithFrame:CGRectMake(0, 0, 320, 390)];
+        _tuningView = [[MetalFGTuningView alloc] initWithFrame:CGRectMake(0, 0, kMFGTuningWidth, kMFGTuningHeight)];
         __weak MetalFGOverlay *weakSelf = self;
         _tuningView.onClose = ^{
             [weakSelf toggleTuningPanel];
@@ -640,13 +667,14 @@ static const CGFloat kMFGPillHeight = 84.0;
     // Position tuning panel intelligently relative to the pill badge
     CGFloat px = self.frame.origin.x;
     CGFloat py = CGRectGetMaxY(self.frame) + 10.0;
-    if (py + 390.0 > rootView.bounds.size.height) {
-        py = fmaxf(20.0, self.frame.origin.y - 390.0 - 10.0);
+    if (py + kMFGTuningHeight > rootView.bounds.size.height) {
+        // Landscape phones are ~428pt tall, so the taller panel may hug the top edge
+        py = fmaxf(8.0, self.frame.origin.y - kMFGTuningHeight - 10.0);
     }
-    if (px + 320.0 > rootView.bounds.size.width) {
-        px = fmaxf(10.0, rootView.bounds.size.width - 330.0);
+    if (px + kMFGTuningWidth > rootView.bounds.size.width) {
+        px = fmaxf(10.0, rootView.bounds.size.width - kMFGTuningWidth - 10.0);
     }
-    _tuningView.frame = CGRectMake(px, py, 320, 390);
+    _tuningView.frame = CGRectMake(px, py, kMFGTuningWidth, kMFGTuningHeight);
     _tuningView.alpha = 0.0;
     _tuningView.transform = CGAffineTransformMakeScale(0.88, 0.88);
     

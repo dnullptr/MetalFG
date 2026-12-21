@@ -486,7 +486,8 @@ fragment float4 metalfg_fragment(RasterizerData in [[stage_in]],
     // Pick the block vector under which sourceTexture(uv + candMV*t) and prevTexture(uv - candMV*t)
     // agree best at this pixel!
     // ========================================================================
-    if (edgeSpread > 0.0012f) {
+    // Thermal Guard lite mode skips this per-pixel re-search (up to 10 extra full-res taps)
+    if (uniforms.liteMode < 0.5f && edgeSpread > 0.0012f) {
         float2 uvA = clamp(uv + effMV * t, float2(0.001f), float2(0.999f));
         float2 uvB = clamp(uv - effMV * t, float2(0.001f), float2(0.999f));
         float fitsMixed = rgb_luma_diff(sourceTexture.sample(linearSampler, uvA).rgb,
@@ -555,7 +556,9 @@ fragment float4 metalfg_fragment(RasterizerData in [[stage_in]],
     // Preserves native texture crispness during sub-pixel warps and smoothly leans to a
     // single warped frame when sampleCurr and samplePrev diverge, eliminating ghosting and smearing.
     // ========================================================================
-    float4 sampleCurr = sample_sharp_clamped(sourceTexture, uvCurr, texelSize, pace);
+    // Thermal Guard lite mode: plain bilinear reads (a large pace disables the 4-tap sharpening)
+    float sharpPace = (uniforms.liteMode > 0.5f) ? 1.0f : pace;
+    float4 sampleCurr = sample_sharp_clamped(sourceTexture, uvCurr, texelSize, sharpPace);
     if (sharePrev <= 0.001f) {
         if (uniforms.debugTint > 0.5f) {
             sampleCurr.g = min(1.0f, sampleCurr.g * 1.35f + 0.15f);
@@ -563,7 +566,7 @@ fragment float4 metalfg_fragment(RasterizerData in [[stage_in]],
         return sampleCurr;
     }
     
-    float4 samplePrev = sample_sharp_clamped(prevTexture, uvPrev, texelSize, pace);
+    float4 samplePrev = sample_sharp_clamped(prevTexture, uvPrev, texelSize, sharpPace);
     if (sharePrev >= 0.999f) {
         if (uniforms.debugTint > 0.5f) {
             samplePrev.g = min(1.0f, samplePrev.g * 1.35f + 0.15f);

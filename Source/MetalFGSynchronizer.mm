@@ -59,13 +59,25 @@ static NSString *MFGThermalStateName(NSProcessInfoThermalState state) {
     // Thermal research diagnostics, reset every 1s HUD window. Guarded by _syncLock.
     double _diagWaitMaxMs;       // Longest block inside [outputLayer nextDrawable]
     double _diagLagMaxMs;        // Longest "game frame done -> present queue starts on it"
-    unsigned _diagSkippedN;      // N frames skipped by the catch-up guard
+    unsigned _diagSkippedN;      // Catch-up frames (S skipped, only Ground Truth N shown)
     double _diagGameGapMaxMs;    // Longest gap between two game frames
     unsigned _diagGameHitches;   // Game frame gaps > 20ms
     // Display link only (sync thread, no lock)
     double _diagTickPeriodSum;
     unsigned _diagTickCount;
     CFTimeInterval _sessionStartTime;
+    
+    // Thermal Guard window counters, reset every 250ms evaluation. Guarded by _syncLock.
+    unsigned _govFrames;
+    unsigned _govHitches;
+    unsigned _govCatchUps;
+    double _govWaitMaxMs;
+    // Thermal Guard governor state (sync thread only)
+    CFTimeInterval _govLastEval;
+    CFTimeInterval _govCleanSince;     // Start of the current run of clean windows (0 = none)
+    CFTimeInterval _govLastFullEnter;  // When we last went Lite -> Full
+    double _govHoldSec;                // Clean time required before Lite -> Full (backs off 3s .. 30s)
+    BOOL _govLite;
 }
 
 @end
@@ -105,6 +117,7 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
         _uiSensitivity = (dict[@"uiSensitivity"] != nil) ? [dict[@"uiSensitivity"] floatValue] : 0.035f;
         _motionDeadzone = (dict[@"motionDeadzone"] != nil) ? [dict[@"motionDeadzone"] floatValue] : 0.0003f;
         _debugTint = (dict[@"debugTint"] != nil) ? [dict[@"debugTint"] boolValue] : NO;
+        _thermalGuard = (dict[@"thermalGuard"] != nil) ? [dict[@"thermalGuard"] boolValue] : YES;
     } else {
         // Initialize clean v2.3.0 defaults (True 50% Midpoint Interpolation)
         _isEnabled = (dict && dict[@"isEnabled"] != nil) ? [dict[@"isEnabled"] boolValue] : YES;
@@ -114,6 +127,7 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
         _uiSensitivity = 0.035f;
         _motionDeadzone = 0.0003f;
         _debugTint = (dict && dict[@"debugTint"] != nil) ? [dict[@"debugTint"] boolValue] : NO;
+        _thermalGuard = (dict && dict[@"thermalGuard"] != nil) ? [dict[@"thermalGuard"] boolValue] : YES;
         [self savePreferences];
     }
 }
@@ -132,6 +146,7 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
     dict[@"uiSensitivity"] = @(_uiSensitivity);
     dict[@"motionDeadzone"] = @(_motionDeadzone);
     dict[@"debugTint"] = @(_debugTint);
+    dict[@"thermalGuard"] = @(_thermalGuard);
     [dict writeToFile:path atomically:YES];
 }
 
@@ -205,6 +220,12 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
         _warper.debugTintEnabled = debugTint;
     }
     os_unfair_lock_unlock(&_syncLock);
+    [self savePreferences];
+}
+
+// The governor itself runs on the sync thread and drops back to Full on its next tick when this is off.
+- (void)setThermalGuard:(BOOL)thermalGuard {
+    _thermalGuard = thermalGuard;
     [self savePreferences];
 }
 
@@ -485,8 +506,15 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
     if (interval > 0.005 && interval < 0.200) {
         double gapMs = interval * 1000.0;
         if (gapMs > _diagGameGapMaxMs) _diagGameGapMaxMs = gapMs;
-        if (gapMs > 20.0) _diagGameHitches++;
+        if (gapMs > 20.0) {
+            _diagGameHitches++;
+        }
+        // Guard hitches are relative to the game's own cadence so 30/40/45fps-capped games don't look pressured
+        if (gapMs > MAX(20.0, 1.5 * _smoothedNativeInterval * 1000.0)) {
+            _govHitches++;
+        }
     }
+    _govFrames++;
     if (drawable.layer && drawable.layer != _activeLayer) {
         _activeLayer = drawable.layer;
     }
@@ -511,12 +539,16 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
                 if (isMajorStall) {
                     [currentWarper resetFrameHistory];
                 }
-                // A newer game frame is already waiting: skip this frame's N so latency can't build up
+                // A newer game frame is already waiting: present only this frame's cheap Ground Truth N
+                // (no motion estimation / warp) so latency can't build up and the GPU gets room back
                 BOOL catchUp = (self->_queuedGameFrames.fetch_sub(1) - 1) > 0;
                 
                 os_unfair_lock_lock(&self->_syncLock);
                 if (lagMs > self->_diagLagMaxMs) self->_diagLagMaxMs = lagMs;
-                if (catchUp) self->_diagSkippedN++;
+                if (catchUp) {
+                    self->_diagSkippedN++;
+                    self->_govCatchUps++;
+                }
                 os_unfair_lock_unlock(&self->_syncLock);
                 
                 [self presentGameDrawable:drawable warper:currentWarper catchUp:catchUp];
@@ -545,6 +577,16 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
     [self recordDrawableWaitSince:waitStart];
     if (!synthDrawable) return;
     
+    if (catchUp) {
+        // Behind the game: skip the expensive S_{N-0.5} and show Ground Truth N with a single blit.
+        // Motion stays evenly spaced (N-1 -> N -> S_{N+0.5}) and N becomes the next warp's base frame.
+        uint64_t cachedSerial = 0;
+        if ([warper cacheSourceTexture:source frameSerial:&cachedSerial]) {
+            [warper presentCachedNativeFrameWithSerial:cachedSerial toDrawable:synthDrawable];
+        }
+        return;
+    }
+    
     uint64_t frameSerial = 0;
     BOOL didInterpolate = [warper processSourceTexture:source outputDrawable:synthDrawable frameSerial:&frameSerial];
     if (!didInterpolate) return; // First frame: Ground Truth was shown directly
@@ -552,8 +594,6 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
     os_unfair_lock_lock(&_syncLock);
     _syntheticFrameCount++;
     os_unfair_lock_unlock(&_syncLock);
-    
-    if (catchUp) return;
     
     waitStart = CACurrentMediaTime();
     id<CAMetalDrawable> nativeDrawable = [outputLayer nextDrawable];
@@ -566,6 +606,7 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
     double ms = (CACurrentMediaTime() - start) * 1000.0;
     os_unfair_lock_lock(&_syncLock);
     if (ms > _diagWaitMaxMs) _diagWaitMaxMs = ms;
+    if (ms > _govWaitMaxMs) _govWaitMaxMs = ms;
     os_unfair_lock_unlock(&_syncLock);
 }
 
@@ -601,9 +642,91 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
     [self notifyNativeFramePresented:texture layer:_activeLayer atTimestamp:timestamp];
 }
 
+#pragma mark - Thermal Guard
+
+// Adaptive GPU governor (sync thread). When the SoC silently lowers GPU clocks, the game alone still
+// fits its 16.7ms frame but game + full S_{N-0.5} warp does not, and everything falls behind together.
+// Full -> Lite on the first pressured 250ms window; Lite -> Full only after a run of clean windows,
+// with exponential backoff (3s .. 30s) if Full keeps overloading the GPU again soon after.
+static const CFTimeInterval kMFGGuardWindow = 0.25;
+static const double kMFGGuardMinHold = 3.0;
+static const double kMFGGuardMaxHold = 30.0;
+
+- (void)evaluateThermalGuardAt:(CFTimeInterval)now {
+    if (now - _govLastEval < kMFGGuardWindow) return;
+    BOOL firstWindow = (_govLastEval == 0);
+    _govLastEval = now;
+    if (_govHoldSec <= 0) _govHoldSec = kMFGGuardMinHold;
+    
+    os_unfair_lock_lock(&_syncLock);
+    unsigned frames = _govFrames, hitches = _govHitches, catchUps = _govCatchUps;
+    double waitMaxMs = _govWaitMaxMs;
+    _govFrames = 0;
+    _govHitches = 0;
+    _govCatchUps = 0;
+    _govWaitMaxMs = 0.0;
+    BOOL enabled = _isEnabled;
+    MetalFGWarper *warper = _warper;
+    os_unfair_lock_unlock(&_syncLock);
+    
+    MetalFGGpuStats gpu = {};
+    MetalFGConsumeGpuStats(&gpu, MetalFGGpuStatsConsumerGuard);
+    if (firstWindow) return;
+    
+    if (!enabled || !_thermalGuard) {
+        if (_govLite) {
+            NSLog(@"[MetalFG][Guard] Lite -> Full (%@)", enabled ? @"guard off" : @"FG off");
+        }
+        _govLite = NO;
+        _govCleanSince = 0;
+        _govHoldSec = kMFGGuardMinHold;
+        warper.liteMode = NO;
+        return;
+    }
+    // Menus / loading / paused game: too few frames to judge (a 30fps game still gives ~7), keep the current mode
+    if (frames < 4) {
+        _govCleanSince = 0;
+        warper.liteMode = _govLite;
+        return;
+    }
+    
+    // The Ground Truth N blit costs the same for any content; when it inflates, the GPU is contended
+    BOOL nInflated = gpu.nativeCount >= 3 && gpu.nativeAvgMs > 1.5;
+    BOOL pressured = catchUps >= 1 || nInflated || hitches >= 2 || waitMaxMs > 20.0;
+    BOOL clean = !pressured && gpu.nativeAvgMs < 1.0;
+    
+    if (!_govLite) {
+        if (now - _govLastFullEnter > kMFGGuardMaxHold) _govHoldSec = kMFGGuardMinHold;
+        if (pressured) {
+            if (_govLastFullEnter > 0 && now - _govLastFullEnter < 10.0) {
+                _govHoldSec = MIN(_govHoldSec * 2.0, kMFGGuardMaxHold);
+            }
+            _govLite = YES;
+            _govCleanSince = 0;
+            NSLog(@"[MetalFG][Guard] Full -> Lite (catchUp=%u hitches=%u waitMax=%.1fms gpuN=%.2fms gpuS=%.2fms) hold=%.0fs",
+                  catchUps, hitches, waitMaxMs, gpu.nativeAvgMs, gpu.synthAvgMs, _govHoldSec);
+        }
+    } else {
+        if (!clean) {
+            _govCleanSince = 0;
+        } else if (_govCleanSince == 0) {
+            _govCleanSince = now;
+        } else if (now - _govCleanSince >= _govHoldSec) {
+            _govLite = NO;
+            _govCleanSince = 0;
+            _govLastFullEnter = now;
+            NSLog(@"[MetalFG][Guard] Lite -> Full (clean for %.0fs, gpuN=%.2fms gpuS=%.2fms)",
+                  _govHoldSec, gpu.nativeAvgMs, gpu.synthAvgMs);
+        }
+    }
+    warper.liteMode = _govLite;
+}
+
 - (void)onDisplayTick:(CADisplayLink *)link {
     @autoreleasepool {
         if (_isBackgrounded) return;
+        
+        [self evaluateThermalGuardAt:CACurrentMediaTime()];
         
         // Refresh period the system actually grants this display link (drops to ~16.7ms if capped at 60Hz)
         CFTimeInterval tickPeriod = link.targetTimestamp - link.timestamp;
@@ -641,7 +764,8 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
             _diagTickCount = 0;
             
             MetalFGGpuStats gpu = {};
-            MetalFGConsumeGpuStats(&gpu);
+            MetalFGConsumeGpuStats(&gpu, MetalFGGpuStatsConsumerHUD);
+            NSString *guardMode = !_thermalGuard ? @"off" : (_govLite ? @"Lite" : @"Full");
             
             NSProcessInfoThermalState thermal = [NSProcessInfo processInfo].thermalState;
             BOOL lowPower = [NSProcessInfo processInfo].isLowPowerModeEnabled;
@@ -659,8 +783,9 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
             NSString *pipelineLine = nil;
             BOOL pipelineHealthy = YES;
             if (enabled) {
-                pipelineLine = [NSString stringWithFormat:@"GPU S %.1f/%.1f N %.1f │ wait %.0f │ lag %.0f │ skip %u",
-                                gpu.synthAvgMs, gpu.synthMaxMs, gpu.nativeAvgMs, waitMaxMs, lagMaxMs, skippedN];
+                pipelineLine = [NSString stringWithFormat:@"GPU S %.1f/%.1f N %.1f │ wait %.0f │ lag %.0f │ skip %u │ %@",
+                                gpu.synthAvgMs, gpu.synthMaxMs, gpu.nativeAvgMs, waitMaxMs, lagMaxMs, skippedN,
+                                _thermalGuard ? guardMode : @"guard off"];
                 // Our S+N work must leave the game room inside its 16.7ms frame; waits/lag > ~1 refresh = backpressure
                 pipelineHealthy = (gpu.synthMaxMs + gpu.nativeMaxMs) < 8.0 && waitMaxMs < 9.0 && lagMaxMs < 9.0 && skippedN == 0;
             }
@@ -676,9 +801,9 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
             
             NSLog(@"[MetalFG] Performance: Native: %.1f FPS | Synthetic: %.1f FPS | Total: %.1f FPS",
                   nativeFps, syntheticFps, nativeFps + syntheticFps);
-            NSLog(@"[MetalFG][Thermal] t=%d:%02d state=%@ lpm=%d displayHz=%.1f sysMax=%ld | gameGapMax=%.1fms hitches=%u | FG=%d gpuS avg=%.2f max=%.2f (n=%u) gpuN avg=%.2f max=%.2f | waitMax=%.1fms lagMax=%.1fms skipN=%u",
+            NSLog(@"[MetalFG][Thermal] t=%d:%02d state=%@ lpm=%d displayHz=%.1f sysMax=%ld | gameGapMax=%.1fms hitches=%u | FG=%d mode=%@ gpuS avg=%.2f max=%.2f (n=%u) gpuN avg=%.2f max=%.2f | waitMax=%.1fms lagMax=%.1fms skipN=%u",
                   (int)(elapsed / 60.0), (int)fmod(elapsed, 60.0), MFGThermalStateName(thermal), lowPower,
-                  displayHz, (long)systemMaxFps, gameGapMaxMs, gameHitches, enabled,
+                  displayHz, (long)systemMaxFps, gameGapMaxMs, gameHitches, enabled, guardMode,
                   gpu.synthAvgMs, gpu.synthMaxMs, gpu.synthCount, gpu.nativeAvgMs, gpu.nativeMaxMs,
                   waitMaxMs, lagMaxMs, skippedN);
         }

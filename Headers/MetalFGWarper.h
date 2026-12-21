@@ -14,11 +14,17 @@ typedef struct {
     unsigned synthCount, nativeCount;
 } MetalFGGpuStats;
 
+typedef NS_ENUM(int, MetalFGGpuStatsConsumer) {
+    MetalFGGpuStatsConsumerHUD = 0,
+    MetalFGGpuStatsConsumerGuard = 1,
+};
+#define kMetalFGGpuStatsConsumerCount 2
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 extern const char kMetalFGIsSyntheticKey;
-void MetalFGConsumeGpuStats(MetalFGGpuStats *outStats);
+void MetalFGConsumeGpuStats(MetalFGGpuStats *outStats, MetalFGGpuStatsConsumer consumer);
 #ifdef __cplusplus
 }
 #endif
@@ -35,6 +41,8 @@ void MetalFGConsumeGpuStats(MetalFGGpuStats *outStats);
 @property (nonatomic, assign) float uiSensitivity;           // Default 0.035 (static UI threshold)
 @property (nonatomic, assign) float motionDeadzone;          // Default 0.0004 (velocity cutoff)
 @property (nonatomic, assign) BOOL debugTintEnabled;
+// Thermal Guard: lighter S_{N-0.5} warp (no sharpening / per-pixel edge re-search) while the GPU is saturated
+@property (atomic, assign) BOOL liteMode;
 
 // Lifecycle
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device
@@ -69,6 +77,11 @@ void MetalFGConsumeGpuStats(MetalFGGpuStats *outStats);
 - (BOOL)processSourceTexture:(id<MTLTexture>)sourceTexture
               outputDrawable:(id<CAMetalDrawable>)outputDrawable
                  frameSerial:(nullable uint64_t *)outSerial;
+
+// Catch-up path: caches sourceTexture as Ground Truth N (so the next S_{N+0.5} can use it) without
+// running motion estimation or the warp. Pair with presentCachedNativeFrameWithSerial: to show N.
+- (BOOL)cacheSourceTexture:(id<MTLTexture>)sourceTexture
+               frameSerial:(nullable uint64_t *)outSerial;
 
 // Reset history (e.g. after irregular stall/hitch)
 - (void)resetFrameHistory;

@@ -117,35 +117,41 @@ static inline void MFGTrackPresentation(id<CAMetalDrawable> drawable, MFGPresent
 // GPU Time Diagnostics (thermal research): how long MetalFG's own work runs on the GPU.
 // When the SoC throttles, this grows and competes with the game's own rendering.
 // ============================================================================
+// Two independent consumers (HUD once per second, Thermal Guard every 250ms) so neither resets the other.
 static os_unfair_lock gGpuLock = OS_UNFAIR_LOCK_INIT;
-static double gGpuSum[2] = { 0.0, 0.0 };
-static double gGpuMax[2] = { 0.0, 0.0 };
-static unsigned gGpuCount[2] = { 0, 0 };
+static double gGpuSum[kMetalFGGpuStatsConsumerCount][2] = {};
+static double gGpuMax[kMetalFGGpuStatsConsumerCount][2] = {};
+static unsigned gGpuCount[kMetalFGGpuStatsConsumerCount][2] = {};
 
 static void MFGRecordGpuTime(id<MTLCommandBuffer> buffer, MFGPresentKind kind) {
     if (buffer.status != MTLCommandBufferStatusCompleted) return;
     double ms = (buffer.GPUEndTime - buffer.GPUStartTime) * 1000.0;
     if (ms <= 0.0 || ms > 250.0) return;
     os_unfair_lock_lock(&gGpuLock);
-    gGpuSum[kind] += ms;
-    if (ms > gGpuMax[kind]) gGpuMax[kind] = ms;
-    gGpuCount[kind]++;
+    for (int c = 0; c < kMetalFGGpuStatsConsumerCount; c++) {
+        gGpuSum[c][kind] += ms;
+        if (ms > gGpuMax[c][kind]) gGpuMax[c][kind] = ms;
+        gGpuCount[c][kind]++;
+    }
     os_unfair_lock_unlock(&gGpuLock);
 }
 
-extern "C" void MetalFGConsumeGpuStats(MetalFGGpuStats *outStats) {
-    if (!outStats) return;
+extern "C" void MetalFGConsumeGpuStats(MetalFGGpuStats *outStats, MetalFGGpuStatsConsumer consumer) {
+    if (!outStats || (int)consumer < 0 || (int)consumer >= kMetalFGGpuStatsConsumerCount) return;
+    int c = (int)consumer;
     os_unfair_lock_lock(&gGpuLock);
-    unsigned s = gGpuCount[MFGPresentKindSynthetic], n = gGpuCount[MFGPresentKindNative];
+    unsigned s = gGpuCount[c][MFGPresentKindSynthetic], n = gGpuCount[c][MFGPresentKindNative];
     outStats->synthCount = s;
     outStats->nativeCount = n;
-    outStats->synthAvgMs = s ? gGpuSum[MFGPresentKindSynthetic] / s : 0.0;
-    outStats->nativeAvgMs = n ? gGpuSum[MFGPresentKindNative] / n : 0.0;
-    outStats->synthMaxMs = gGpuMax[MFGPresentKindSynthetic];
-    outStats->nativeMaxMs = gGpuMax[MFGPresentKindNative];
-    gGpuSum[0] = gGpuSum[1] = 0.0;
-    gGpuMax[0] = gGpuMax[1] = 0.0;
-    gGpuCount[0] = gGpuCount[1] = 0;
+    outStats->synthAvgMs = s ? gGpuSum[c][MFGPresentKindSynthetic] / s : 0.0;
+    outStats->nativeAvgMs = n ? gGpuSum[c][MFGPresentKindNative] / n : 0.0;
+    outStats->synthMaxMs = gGpuMax[c][MFGPresentKindSynthetic];
+    outStats->nativeMaxMs = gGpuMax[c][MFGPresentKindNative];
+    for (int k = 0; k < 2; k++) {
+        gGpuSum[c][k] = 0.0;
+        gGpuMax[c][k] = 0.0;
+        gGpuCount[c][k] = 0;
+    }
     os_unfair_lock_unlock(&gGpuLock);
 }
 
@@ -173,6 +179,8 @@ static NSString * const kEmbeddedMetalSource = @""
 "    float disocclusionThreshold;\n"
 "    float motionDeadzone;\n"
 "    float debugTint;\n"
+"    float liteMode;\n"
+"    float pad0, pad1, pad2;\n"
 "};\n"
 "\n"
 "struct RasterizerData {\n"
@@ -467,7 +475,7 @@ static NSString * const kEmbeddedMetalSource = @""
 "            return currColor;\n"
 "        }\n"
 "    }\n"
-"    if (edgeSpread > 0.0012f) {\n"
+"    if (uniforms.liteMode < 0.5f && edgeSpread > 0.0012f) {\n"
 "        float2 uvA = clamp(uv + effMV * t, float2(0.001f), float2(0.999f));\n"
 "        float2 uvB = clamp(uv - effMV * t, float2(0.001f), float2(0.999f));\n"
 "        float fitsMixed = rgb_luma_diff(sourceTexture.sample(linearSampler, uvA).rgb, prevTexture.sample(linearSampler, uvB).rgb);\n"
@@ -505,12 +513,13 @@ static NSString * const kEmbeddedMetalSource = @""
 "        if (occPrev > occCurr + 0.05f) sharePrev = 0.5f * (1.0f - saturate((occPrev - occCurr) * 1.25f));\n"
 "        else if (occCurr > occPrev + 0.05f) sharePrev = mix(0.5f, 1.0f, saturate((occCurr - occPrev) * 1.25f));\n"
 "    }\n"
-"    float4 sampleCurr = sample_sharp_clamped(sourceTexture, uvCurr, texelSize, pace);\n"
+"    float sharpPace = (uniforms.liteMode > 0.5f) ? 1.0f : pace;\n"
+"    float4 sampleCurr = sample_sharp_clamped(sourceTexture, uvCurr, texelSize, sharpPace);\n"
 "    if (sharePrev <= 0.001f) {\n"
 "        if (uniforms.debugTint > 0.5f) sampleCurr.g = min(1.0f, sampleCurr.g * 1.35f + 0.15f);\n"
 "        return sampleCurr;\n"
 "    }\n"
-"    float4 samplePrev = sample_sharp_clamped(prevTexture, uvPrev, texelSize, pace);\n"
+"    float4 samplePrev = sample_sharp_clamped(prevTexture, uvPrev, texelSize, sharpPace);\n"
 "    if (sharePrev >= 0.999f) {\n"
 "        if (uniforms.debugTint > 0.5f) samplePrev.g = min(1.0f, samplePrev.g * 1.35f + 0.15f);\n"
 "        return samplePrev;\n"
@@ -865,11 +874,12 @@ static const MetalFGVertex kQuadVertices[6] = {
         [enc setFragmentTexture:prevTex atIndex:MetalFGTextureIndexPrev];
     }
     
-    MetalFGWarpUniforms warpUniforms;
+    MetalFGWarpUniforms warpUniforms = {};
     warpUniforms.timeOffsetFactor = self.motionScale;
     warpUniforms.disocclusionThreshold = self.disocclusionThreshold;
     warpUniforms.motionDeadzone = self.motionDeadzone;
     warpUniforms.debugTint = self.debugTintEnabled ? 1.0f : 0.0f;
+    warpUniforms.liteMode = self.liteMode ? 1.0f : 0.0f;
     [enc setFragmentBytes:&warpUniforms length:sizeof(warpUniforms) atIndex:MetalFGBufferIndexWarpUniforms];
     
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
@@ -1023,11 +1033,12 @@ static const MetalFGVertex kQuadVertices[6] = {
     [enc setFragmentTexture:mvToUse atIndex:MetalFGTextureIndexMotionVectors];
     [enc setFragmentTexture:prevTexture atIndex:MetalFGTextureIndexPrev];
     
-    MetalFGWarpUniforms warpUniforms;
+    MetalFGWarpUniforms warpUniforms = {};
     warpUniforms.timeOffsetFactor = self.motionScale;
     warpUniforms.disocclusionThreshold = self.disocclusionThreshold;
     warpUniforms.motionDeadzone = self.motionDeadzone;
     warpUniforms.debugTint = self.debugTintEnabled ? 1.0f : 0.0f;
+    warpUniforms.liteMode = self.liteMode ? 1.0f : 0.0f;
     [enc setFragmentBytes:&warpUniforms length:sizeof(warpUniforms) atIndex:MetalFGBufferIndexWarpUniforms];
     
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
@@ -1167,11 +1178,12 @@ static const MetalFGVertex kQuadVertices[6] = {
         [enc setFragmentTexture:mvToUse atIndex:MetalFGTextureIndexMotionVectors];
         [enc setFragmentTexture:prevTexture atIndex:MetalFGTextureIndexPrev];   // Frame N-1
         
-        MetalFGWarpUniforms warpUniforms;
+        MetalFGWarpUniforms warpUniforms = {};
         warpUniforms.timeOffsetFactor = self.motionScale;
         warpUniforms.disocclusionThreshold = self.disocclusionThreshold;
         warpUniforms.motionDeadzone = self.motionDeadzone;
         warpUniforms.debugTint = self.debugTintEnabled ? 1.0f : 0.0f;
+        warpUniforms.liteMode = self.liteMode ? 1.0f : 0.0f;
         [enc setFragmentBytes:&warpUniforms length:sizeof(warpUniforms) atIndex:MetalFGBufferIndexWarpUniforms];
         
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
@@ -1226,6 +1238,64 @@ static const MetalFGVertex kQuadVertices[6] = {
     [cmdBuffer commit];
     os_unfair_lock_unlock(&_presentLock);
     return didInterpolate;
+}
+
+- (BOOL)cacheSourceTexture:(id<MTLTexture>)sourceTexture frameSerial:(uint64_t *)outSerial {
+    if (outSerial) *outSerial = 0;
+    if (!_isReady) return NO;
+    if (!sourceTexture || sourceTexture.width < 250 || sourceTexture.height < 150) return NO;
+    
+    [self ensureTextureStorageForSource:sourceTexture];
+    
+    os_unfair_lock_lock(&_textureLock);
+    NSInteger writeIdx = _activeWriteIndex;
+    id<MTLTexture> destTexture = _cachedTextures[writeIdx];
+    os_unfair_lock_unlock(&_textureLock);
+    
+    if (!destTexture ||
+        destTexture.width != sourceTexture.width ||
+        destTexture.height != sourceTexture.height ||
+        destTexture.pixelFormat != sourceTexture.pixelFormat) {
+        return NO;
+    }
+    
+    os_unfair_lock_lock(&_presentLock);
+    
+    id<MTLCommandBuffer> cmdBuffer = [_commandQueue commandBuffer];
+    cmdBuffer.label = @"com.metalfg.cacheOnly";
+    
+    id<MTLBlitCommandEncoder> blit = [cmdBuffer blitCommandEncoder];
+    [blit copyFromTexture:sourceTexture
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(sourceTexture.width, sourceTexture.height, 1)
+                toTexture:destTexture
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    
+    os_unfair_lock_lock(&_textureLock);
+    _activeReadIndex = writeIdx;
+    _activeWriteIndex = (writeIdx == 0 ? 1 : 0);
+    _hasValidBaseFrame = YES;
+    uint64_t serial = ++_frameSerial;
+    os_unfair_lock_unlock(&_textureLock);
+    if (outSerial) *outSerial = serial;
+    
+    _inFlightGpuFrames.fetch_add(1);
+    __weak MetalFGWarper *weakSelf = self;
+    [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        MetalFGWarper *strongSelf = weakSelf;
+        if (strongSelf) {
+            strongSelf->_inFlightGpuFrames.fetch_sub(1);
+        }
+    }];
+    
+    [cmdBuffer commit];
+    os_unfair_lock_unlock(&_presentLock);
+    return YES;
 }
 
 - (BOOL)presentCachedNativeFrameToDrawable:(id<CAMetalDrawable>)targetDrawable {

@@ -23,6 +23,7 @@ extern volatile NSInteger MetalFGSystemMaxFPS;
 
 @property (nonatomic, assign) BOOL isEnabled;
 @property (nonatomic, assign) BOOL debugTint;         // Visual tint for synthetic frames
+@property (nonatomic, assign) BOOL thermalGuard;      // Adaptive Full/Lite warp when the GPU is overloaded (default YES)
 
 // Dynamic Tuning Parameters
 @property (nonatomic, assign) float motionScale;             // Default: 0.45 (Range: 0.10 - 0.70)
