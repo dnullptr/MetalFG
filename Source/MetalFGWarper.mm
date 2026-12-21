@@ -118,36 +118,45 @@ static inline void MFGTrackPresentation(id<CAMetalDrawable> drawable, MFGPresent
 // When the SoC throttles, this grows and competes with the game's own rendering.
 // ============================================================================
 // Two independent consumers (HUD once per second, Thermal Guard every 250ms) so neither resets the other.
+// Synthetic/Native match MFGPresentKind; Cache/Motion/Warp break S down per pass (separate command buffers).
+enum { MFGGpuPassSynthetic = 0, MFGGpuPassNative = 1, MFGGpuPassCache, MFGGpuPassMotion, MFGGpuPassWarp, MFGGpuPassCount };
 static os_unfair_lock gGpuLock = OS_UNFAIR_LOCK_INIT;
-static double gGpuSum[kMetalFGGpuStatsConsumerCount][2] = {};
-static double gGpuMax[kMetalFGGpuStatsConsumerCount][2] = {};
-static unsigned gGpuCount[kMetalFGGpuStatsConsumerCount][2] = {};
+static double gGpuSum[kMetalFGGpuStatsConsumerCount][MFGGpuPassCount] = {};
+static double gGpuMax[kMetalFGGpuStatsConsumerCount][MFGGpuPassCount] = {};
+static unsigned gGpuCount[kMetalFGGpuStatsConsumerCount][MFGGpuPassCount] = {};
 
-static void MFGRecordGpuTime(id<MTLCommandBuffer> buffer, MFGPresentKind kind) {
-    if (buffer.status != MTLCommandBufferStatusCompleted) return;
-    double ms = (buffer.GPUEndTime - buffer.GPUStartTime) * 1000.0;
+static void MFGRecordGpuMs(double ms, int pass) {
     if (ms <= 0.0 || ms > 250.0) return;
     os_unfair_lock_lock(&gGpuLock);
     for (int c = 0; c < kMetalFGGpuStatsConsumerCount; c++) {
-        gGpuSum[c][kind] += ms;
-        if (ms > gGpuMax[c][kind]) gGpuMax[c][kind] = ms;
-        gGpuCount[c][kind]++;
+        gGpuSum[c][pass] += ms;
+        if (ms > gGpuMax[c][pass]) gGpuMax[c][pass] = ms;
+        gGpuCount[c][pass]++;
     }
     os_unfair_lock_unlock(&gGpuLock);
+}
+
+static void MFGRecordGpuTime(id<MTLCommandBuffer> buffer, int pass) {
+    if (buffer.status != MTLCommandBufferStatusCompleted) return;
+    MFGRecordGpuMs((buffer.GPUEndTime - buffer.GPUStartTime) * 1000.0, pass);
 }
 
 extern "C" void MetalFGConsumeGpuStats(MetalFGGpuStats *outStats, MetalFGGpuStatsConsumer consumer) {
     if (!outStats || (int)consumer < 0 || (int)consumer >= kMetalFGGpuStatsConsumerCount) return;
     int c = (int)consumer;
     os_unfair_lock_lock(&gGpuLock);
-    unsigned s = gGpuCount[c][MFGPresentKindSynthetic], n = gGpuCount[c][MFGPresentKindNative];
+    unsigned s = gGpuCount[c][MFGGpuPassSynthetic], n = gGpuCount[c][MFGGpuPassNative];
     outStats->synthCount = s;
     outStats->nativeCount = n;
-    outStats->synthAvgMs = s ? gGpuSum[c][MFGPresentKindSynthetic] / s : 0.0;
-    outStats->nativeAvgMs = n ? gGpuSum[c][MFGPresentKindNative] / n : 0.0;
-    outStats->synthMaxMs = gGpuMax[c][MFGPresentKindSynthetic];
-    outStats->nativeMaxMs = gGpuMax[c][MFGPresentKindNative];
-    for (int k = 0; k < 2; k++) {
+    outStats->synthAvgMs = s ? gGpuSum[c][MFGGpuPassSynthetic] / s : 0.0;
+    outStats->nativeAvgMs = n ? gGpuSum[c][MFGGpuPassNative] / n : 0.0;
+    outStats->synthMaxMs = gGpuMax[c][MFGGpuPassSynthetic];
+    outStats->nativeMaxMs = gGpuMax[c][MFGGpuPassNative];
+    unsigned cc = gGpuCount[c][MFGGpuPassCache], mc = gGpuCount[c][MFGGpuPassMotion], wc = gGpuCount[c][MFGGpuPassWarp];
+    outStats->cacheAvgMs = cc ? gGpuSum[c][MFGGpuPassCache] / cc : 0.0;
+    outStats->motionAvgMs = mc ? gGpuSum[c][MFGGpuPassMotion] / mc : 0.0;
+    outStats->warpAvgMs = wc ? gGpuSum[c][MFGGpuPassWarp] / wc : 0.0;
+    for (int k = 0; k < MFGGpuPassCount; k++) {
         gGpuSum[c][k] = 0.0;
         gGpuMax[c][k] = 0.0;
         gGpuCount[c][k] = 0;
@@ -1127,8 +1136,19 @@ static const MetalFGVertex kQuadVertices[6] = {
     [blit endEncoding];
     
     BOOL didInterpolate = NO;
+    id<MTLCommandBuffer> cacheBuffer = nil;
     
     if (hasPrevFrame && prevTexture && bmePipeline && rawMVTexture && warpPipeline) {
+        // Per-pass GPU timing (thermal research): cache copy, motion estimation and warp each run in
+        // their own command buffer. Same queue, committed in order, so execution order is unchanged.
+        cacheBuffer = cmdBuffer;
+        [cacheBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+            MFGRecordGpuTime(buffer, MFGGpuPassCache);
+        }];
+        [cacheBuffer commit];
+        cmdBuffer = [_commandQueue commandBuffer];
+        cmdBuffer.label = @"com.metalfg.motionEstimation";
+        
         // Pass 2: Coarse-to-Fine Block Motion Estimation between Frame N-1 and Frame N
         id<MTLComputeCommandEncoder> comp = [cmdBuffer computeCommandEncoder];
         comp.label = @"com.metalfg.bmePass";
@@ -1164,6 +1184,13 @@ static const MetalFGVertex kQuadVertices[6] = {
             [medComp endEncoding];
             mvToUse = smoothMVTexture;
         }
+        
+        [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+            MFGRecordGpuTime(buffer, MFGGpuPassMotion);
+        }];
+        [cmdBuffer commit];
+        cmdBuffer = [_commandQueue commandBuffer];
+        cmdBuffer.label = @"com.metalfg.warp";
         
         // Pass 3: True Midpoint Interpolation Render Pass (S_{N-0.5}) into drawable
         MTLRenderPassDescriptor *passDesc = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1228,7 +1255,13 @@ static const MetalFGVertex kQuadVertices[6] = {
     
     __weak MetalFGWarper *weakSelf = self;
     [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-        if (didInterpolate) MFGRecordGpuTime(buffer, MFGPresentKindSynthetic);
+        if (didInterpolate) {
+            MFGRecordGpuTime(buffer, MFGGpuPassWarp);
+            // S = span from the cache copy's start to the warp's end (comparable to the old single-buffer S)
+            if (buffer.status == MTLCommandBufferStatusCompleted && cacheBuffer.status == MTLCommandBufferStatusCompleted) {
+                MFGRecordGpuMs((buffer.GPUEndTime - cacheBuffer.GPUStartTime) * 1000.0, MFGGpuPassSynthetic);
+            }
+        }
         MetalFGWarper *strongSelf = weakSelf;
         if (strongSelf) {
             strongSelf->_inFlightGpuFrames.fetch_sub(1);
@@ -1349,7 +1382,7 @@ static const MetalFGVertex kQuadVertices[6] = {
     _inFlightGpuFrames.fetch_add(1);
     __weak MetalFGWarper *weakSelf = self;
     [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-        MFGRecordGpuTime(buffer, MFGPresentKindNative);
+        MFGRecordGpuTime(buffer, MFGGpuPassNative);
         MetalFGWarper *strongSelf = weakSelf;
         if (strongSelf) {
             strongSelf->_inFlightGpuFrames.fetch_sub(1);

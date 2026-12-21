@@ -77,6 +77,7 @@ static NSString *MFGThermalStateName(NSProcessInfoThermalState state) {
     CFTimeInterval _govCleanSince;     // Start of the current run of clean windows (0 = none)
     CFTimeInterval _govLastFullEnter;  // When we last went Lite -> Full
     double _govHoldSec;                // Clean time required before Lite -> Full (backs off 3s .. 30s)
+    unsigned _govWeakStreak;           // Consecutive windows with weak pressure evidence
     BOOL _govLite;
 }
 
@@ -680,20 +681,27 @@ static const double kMFGGuardMaxHold = 30.0;
         _govLite = NO;
         _govCleanSince = 0;
         _govHoldSec = kMFGGuardMinHold;
+        _govWeakStreak = 0;
         warper.liteMode = NO;
         return;
     }
     // Menus / loading / paused game: too few frames to judge (a 30fps game still gives ~7), keep the current mode
     if (frames < 4) {
         _govCleanSince = 0;
+        _govWeakStreak = 0;
         warper.liteMode = _govLite;
         return;
     }
     
-    // The Ground Truth N blit costs the same for any content; when it inflates, the GPU is contended
+    // The Ground Truth N blit costs the same for any content; when it inflates, the GPU is contended.
+    // Strong evidence switches at once; weak evidence (one catch-up, a few hitches, a long wait — often
+    // just game-side asset streaming on a cool phone) must repeat in 2 consecutive windows.
     BOOL nInflated = gpu.nativeCount >= 3 && gpu.nativeAvgMs > 1.5;
-    BOOL pressured = catchUps >= 1 || nInflated || hitches >= 2 || waitMaxMs > 20.0;
-    BOOL clean = !pressured && gpu.nativeAvgMs < 1.0;
+    BOOL strong = nInflated || catchUps >= 2;
+    BOOL weak = catchUps >= 1 || hitches >= 2 || waitMaxMs > 20.0;
+    _govWeakStreak = weak ? _govWeakStreak + 1 : 0;
+    BOOL pressured = strong || _govWeakStreak >= 2;
+    BOOL clean = !strong && !weak && gpu.nativeAvgMs < 1.0;
     
     if (!_govLite) {
         if (now - _govLastFullEnter > kMFGGuardMaxHold) _govHoldSec = kMFGGuardMinHold;
@@ -703,8 +711,8 @@ static const double kMFGGuardMaxHold = 30.0;
             }
             _govLite = YES;
             _govCleanSince = 0;
-            NSLog(@"[MetalFG][Guard] Full -> Lite (catchUp=%u hitches=%u waitMax=%.1fms gpuN=%.2fms gpuS=%.2fms) hold=%.0fs",
-                  catchUps, hitches, waitMaxMs, gpu.nativeAvgMs, gpu.synthAvgMs, _govHoldSec);
+            NSLog(@"[MetalFG][Guard] Full -> Lite (%@ catchUp=%u hitches=%u waitMax=%.1fms gpuN=%.2fms gpuS=%.2fms) hold=%.0fs",
+                  strong ? @"strong" : @"sustained", catchUps, hitches, waitMaxMs, gpu.nativeAvgMs, gpu.synthAvgMs, _govHoldSec);
         }
     } else {
         if (!clean) {
@@ -801,10 +809,11 @@ static const double kMFGGuardMaxHold = 30.0;
             
             NSLog(@"[MetalFG] Performance: Native: %.1f FPS | Synthetic: %.1f FPS | Total: %.1f FPS",
                   nativeFps, syntheticFps, nativeFps + syntheticFps);
-            NSLog(@"[MetalFG][Thermal] t=%d:%02d state=%@ lpm=%d displayHz=%.1f sysMax=%ld | gameGapMax=%.1fms hitches=%u | FG=%d mode=%@ gpuS avg=%.2f max=%.2f (n=%u) gpuN avg=%.2f max=%.2f | waitMax=%.1fms lagMax=%.1fms skipN=%u",
+            NSLog(@"[MetalFG][Thermal] t=%d:%02d state=%@ lpm=%d displayHz=%.1f sysMax=%ld | gameGapMax=%.1fms hitches=%u | FG=%d mode=%@ gpuS avg=%.2f max=%.2f (n=%u) [cache=%.2f me=%.2f warp=%.2f] gpuN avg=%.2f max=%.2f | waitMax=%.1fms lagMax=%.1fms skipN=%u",
                   (int)(elapsed / 60.0), (int)fmod(elapsed, 60.0), MFGThermalStateName(thermal), lowPower,
                   displayHz, (long)systemMaxFps, gameGapMaxMs, gameHitches, enabled, guardMode,
-                  gpu.synthAvgMs, gpu.synthMaxMs, gpu.synthCount, gpu.nativeAvgMs, gpu.nativeMaxMs,
+                  gpu.synthAvgMs, gpu.synthMaxMs, gpu.synthCount, gpu.cacheAvgMs, gpu.motionAvgMs, gpu.warpAvgMs,
+                  gpu.nativeAvgMs, gpu.nativeMaxMs,
                   waitMaxMs, lagMaxMs, skippedN);
         }
         // Ground Truth Frame N is now presented from _presentQueue right after S_{N-0.5};

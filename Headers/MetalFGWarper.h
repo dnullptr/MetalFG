@@ -12,6 +12,8 @@ typedef struct {
     double synthAvgMs, synthMaxMs;
     double nativeAvgMs, nativeMaxMs;
     unsigned synthCount, nativeCount;
+    // Per-pass breakdown of S (GPU execution time of each pass's own command buffer)
+    double cacheAvgMs, motionAvgMs, warpAvgMs;
 } MetalFGGpuStats;
 
 typedef NS_ENUM(int, MetalFGGpuStatsConsumer) {
