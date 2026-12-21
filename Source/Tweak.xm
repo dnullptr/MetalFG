@@ -49,6 +49,8 @@ static inline BOOL IsGameLayerCandidate(CAMetalLayer *layer) {
 %hook UIScreen
 
 - (NSInteger)maximumFramesPerSecond {
+    // Remember the real system cap for the thermal diagnostics HUD, but keep unlocking 120Hz for the game
+    MetalFGSystemMaxFPS = %orig;
     return 120;
 }
 

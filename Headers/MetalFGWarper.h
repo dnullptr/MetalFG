@@ -6,10 +6,19 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// GPU execution time of MetalFG's own command buffers since the last call (thermal diagnostics).
+// "synth" = cache copy + motion estimation + S_{N-0.5} warp; "native" = Ground Truth N blit.
+typedef struct {
+    double synthAvgMs, synthMaxMs;
+    double nativeAvgMs, nativeMaxMs;
+    unsigned synthCount, nativeCount;
+} MetalFGGpuStats;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 extern const char kMetalFGIsSyntheticKey;
+void MetalFGConsumeGpuStats(MetalFGGpuStats *outStats);
 #ifdef __cplusplus
 }
 #endif

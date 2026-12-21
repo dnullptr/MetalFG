@@ -21,6 +21,13 @@ NS_ASSUME_NONNULL_BEGIN
                                 dropped:(unsigned)dropped
                             orderBreaks:(unsigned)orderBreaks;
 
+// Thermal research lines: device thermal state / display refresh / game cadence, and MetalFG's own
+// GPU cost + pipeline backpressure (pipelineLine is nil while FG is off). thermalLevel = NSProcessInfoThermalState.
+- (void)updateDiagnosticsWithThermalLine:(NSString *)thermalLine
+                            thermalLevel:(NSInteger)thermalLevel
+                            pipelineLine:(nullable NSString *)pipelineLine
+                         pipelineHealthy:(BOOL)pipelineHealthy;
+
 // Open/close the live tuning panel
 - (void)toggleTuningPanel;
 

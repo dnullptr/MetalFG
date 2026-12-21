@@ -417,11 +417,16 @@
 // ============================================================================
 // On-Screen Floating Pill Badge with Integrated Tuning Controls
 // ============================================================================
+static const CGFloat kMFGPillWidth = 260.0;
+static const CGFloat kMFGPillHeight = 84.0;
+
 @interface MetalFGOverlay () {
     UIView *_pillView;
     UIView *_statusDot;
     UILabel *_fpsLabel;
     UILabel *_pacingLabel;
+    UILabel *_thermalLabel;
+    UILabel *_pipelineLabel;
     UIButton *_gearButton;
     BOOL _isMinimized;
     MetalFGOverlayWindow *_overlayWindow;
@@ -436,7 +441,7 @@
     static MetalFGOverlay *sOverlay = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        sOverlay = [[MetalFGOverlay alloc] initWithFrame:CGRectMake(50, 40, 224, 52)];
+        sOverlay = [[MetalFGOverlay alloc] initWithFrame:CGRectMake(50, 40, kMFGPillWidth, kMFGPillHeight)];
     });
     return sOverlay;
 }
@@ -465,7 +470,7 @@
         [_pillView addSubview:_statusDot];
         
         // FPS text label
-        _fpsLabel = [[UILabel alloc] initWithFrame:CGRectMake(26, 2, 158, 30)];
+        _fpsLabel = [[UILabel alloc] initWithFrame:CGRectMake(26, 2, kMFGPillWidth - 66, 30)];
         _fpsLabel.textColor = [UIColor whiteColor];
         _fpsLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightBold];
         _fpsLabel.text = @"⚡ MetalFG: Ready";
@@ -473,16 +478,32 @@
         [_pillView addSubview:_fpsLabel];
         
         // Display pacing line: ✓ = held ~8.3ms (one 120Hz refresh), ✗ = any other hold duration
-        _pacingLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 32, 200, 16)];
+        _pacingLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 32, kMFGPillWidth - 24, 16)];
         _pacingLabel.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
         _pacingLabel.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
         _pacingLabel.text = @"Pacing: waiting…";
         _pacingLabel.adjustsFontSizeToFitWidth = YES;
         [_pillView addSubview:_pacingLabel];
         
+        // Thermal research: thermal state, session time, real display refresh, game frame gaps
+        _thermalLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 48, kMFGPillWidth - 24, 16)];
+        _thermalLabel.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+        _thermalLabel.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
+        _thermalLabel.text = @"🌡 waiting…";
+        _thermalLabel.adjustsFontSizeToFitWidth = YES;
+        [_pillView addSubview:_thermalLabel];
+        
+        // Thermal research: MetalFG GPU cost (avg/max ms) and present-queue backpressure (max ms)
+        _pipelineLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 64, kMFGPillWidth - 24, 16)];
+        _pipelineLabel.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+        _pipelineLabel.font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
+        _pipelineLabel.text = @"GPU: waiting…";
+        _pipelineLabel.adjustsFontSizeToFitWidth = YES;
+        [_pillView addSubview:_pipelineLabel];
+        
         // Gear Button (⚙️) for instant one-tap access to live tuning panel
         _gearButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        _gearButton.frame = CGRectMake(188, 3, 30, 30);
+        _gearButton.frame = CGRectMake(kMFGPillWidth - 36, 3, 30, 30);
         [_gearButton setTitle:@"⚙️" forState:UIControlStateNormal];
         _gearButton.titleLabel.font = [UIFont systemFontOfSize:14];
         _gearButton.backgroundColor = [UIColor colorWithWhite:0.25 alpha:0.35];
@@ -562,14 +583,18 @@
             self->_statusDot.center = CGPointMake(18, 18);
             self->_fpsLabel.alpha = 0.0;
             self->_pacingLabel.alpha = 0.0;
+            self->_thermalLabel.alpha = 0.0;
+            self->_pipelineLabel.alpha = 0.0;
             self->_gearButton.alpha = 0.0;
         } else {
-            self.bounds = CGRectMake(0, 0, 224, 52);
+            self.bounds = CGRectMake(0, 0, kMFGPillWidth, kMFGPillHeight);
             self->_pillView.frame = self.bounds;
             self->_pillView.layer.cornerRadius = 18.0;
             self->_statusDot.frame = CGRectMake(10, 13, 10, 10);
             self->_fpsLabel.alpha = 1.0;
             self->_pacingLabel.alpha = 1.0;
+            self->_thermalLabel.alpha = 1.0;
+            self->_pipelineLabel.alpha = 1.0;
             self->_gearButton.alpha = 1.0;
         }
     }];
@@ -674,7 +699,7 @@
             [vc.view addSubview:self];
             
             // Set initial position: top-left with safe padding
-            self.frame = CGRectMake(50, 40, 224, 52);
+            self.frame = CGRectMake(50, 40, kMFGPillWidth, kMFGPillHeight);
         } else {
             if (activeScene && self->_overlayWindow.windowScene != activeScene) {
                 self->_overlayWindow.windowScene = activeScene;
@@ -749,6 +774,30 @@
         self->_pacingLabel.textColor = clean
             ? [UIColor colorWithRed:0.35 green:0.95 blue:0.55 alpha:1.0]
             : [UIColor colorWithRed:1.0 green:0.70 blue:0.25 alpha:1.0];
+    });
+}
+
+- (void)updateDiagnosticsWithThermalLine:(NSString *)thermalLine
+                            thermalLevel:(NSInteger)thermalLevel
+                            pipelineLine:(NSString *)pipelineLine
+                         pipelineHealthy:(BOOL)pipelineHealthy {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_thermalLabel.text = thermalLine;
+        switch (thermalLevel) {
+            case 0: self->_thermalLabel.textColor = [UIColor colorWithRed:0.35 green:0.95 blue:0.55 alpha:1.0]; break; // Nominal
+            case 1: self->_thermalLabel.textColor = [UIColor colorWithRed:1.0 green:0.90 blue:0.30 alpha:1.0]; break;  // Fair
+            case 2: self->_thermalLabel.textColor = [UIColor colorWithRed:1.0 green:0.60 blue:0.20 alpha:1.0]; break;  // Serious
+            default: self->_thermalLabel.textColor = [UIColor colorWithRed:1.0 green:0.30 blue:0.30 alpha:1.0]; break; // Critical
+        }
+        if (pipelineLine) {
+            self->_pipelineLabel.text = pipelineLine;
+            self->_pipelineLabel.textColor = pipelineHealthy
+                ? [UIColor colorWithRed:0.35 green:0.95 blue:0.55 alpha:1.0]
+                : [UIColor colorWithRed:1.0 green:0.70 blue:0.25 alpha:1.0];
+        } else {
+            self->_pipelineLabel.text = @"GPU: — (FG off)";
+            self->_pipelineLabel.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+        }
     });
 }
 

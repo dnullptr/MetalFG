@@ -113,6 +113,42 @@ static inline void MFGTrackPresentation(id<CAMetalDrawable> drawable, MFGPresent
     }];
 }
 
+// ============================================================================
+// GPU Time Diagnostics (thermal research): how long MetalFG's own work runs on the GPU.
+// When the SoC throttles, this grows and competes with the game's own rendering.
+// ============================================================================
+static os_unfair_lock gGpuLock = OS_UNFAIR_LOCK_INIT;
+static double gGpuSum[2] = { 0.0, 0.0 };
+static double gGpuMax[2] = { 0.0, 0.0 };
+static unsigned gGpuCount[2] = { 0, 0 };
+
+static void MFGRecordGpuTime(id<MTLCommandBuffer> buffer, MFGPresentKind kind) {
+    if (buffer.status != MTLCommandBufferStatusCompleted) return;
+    double ms = (buffer.GPUEndTime - buffer.GPUStartTime) * 1000.0;
+    if (ms <= 0.0 || ms > 250.0) return;
+    os_unfair_lock_lock(&gGpuLock);
+    gGpuSum[kind] += ms;
+    if (ms > gGpuMax[kind]) gGpuMax[kind] = ms;
+    gGpuCount[kind]++;
+    os_unfair_lock_unlock(&gGpuLock);
+}
+
+extern "C" void MetalFGConsumeGpuStats(MetalFGGpuStats *outStats) {
+    if (!outStats) return;
+    os_unfair_lock_lock(&gGpuLock);
+    unsigned s = gGpuCount[MFGPresentKindSynthetic], n = gGpuCount[MFGPresentKindNative];
+    outStats->synthCount = s;
+    outStats->nativeCount = n;
+    outStats->synthAvgMs = s ? gGpuSum[MFGPresentKindSynthetic] / s : 0.0;
+    outStats->nativeAvgMs = n ? gGpuSum[MFGPresentKindNative] / n : 0.0;
+    outStats->synthMaxMs = gGpuMax[MFGPresentKindSynthetic];
+    outStats->nativeMaxMs = gGpuMax[MFGPresentKindNative];
+    gGpuSum[0] = gGpuSum[1] = 0.0;
+    gGpuMax[0] = gGpuMax[1] = 0.0;
+    gGpuCount[0] = gGpuCount[1] = 0;
+    os_unfair_lock_unlock(&gGpuLock);
+}
+
 // Embedded fallback Metal Shading Language source (SMFG 1.3 Super-Motion Engine v3.0.0)
 static NSString * const kEmbeddedMetalSource = @""
 "#include <metal_stdlib>\n"
@@ -1180,6 +1216,7 @@ static const MetalFGVertex kQuadVertices[6] = {
     
     __weak MetalFGWarper *weakSelf = self;
     [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        if (didInterpolate) MFGRecordGpuTime(buffer, MFGPresentKindSynthetic);
         MetalFGWarper *strongSelf = weakSelf;
         if (strongSelf) {
             strongSelf->_inFlightGpuFrames.fetch_sub(1);
@@ -1242,6 +1279,7 @@ static const MetalFGVertex kQuadVertices[6] = {
     _inFlightGpuFrames.fetch_add(1);
     __weak MetalFGWarper *weakSelf = self;
     [cmdBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        MFGRecordGpuTime(buffer, MFGPresentKindNative);
         MetalFGWarper *strongSelf = weakSelf;
         if (strongSelf) {
             strongSelf->_inFlightGpuFrames.fetch_sub(1);

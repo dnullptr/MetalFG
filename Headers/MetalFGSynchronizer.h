@@ -6,6 +6,16 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// What iOS really reports for UIScreen.maximumFramesPerSecond (the Tweak.xm hook always returns 120
+// to the game). iOS lowers it in Low Power Mode and may lower it under thermal pressure. 0 = unknown.
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern volatile NSInteger MetalFGSystemMaxFPS;
+#ifdef __cplusplus
+}
+#endif
+
 @interface MetalFGSynchronizer : NSObject
 
 // Singleton

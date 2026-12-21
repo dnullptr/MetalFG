@@ -6,6 +6,18 @@
 #import <objc/runtime.h>
 #import <atomic>
 
+volatile NSInteger MetalFGSystemMaxFPS = 0; // C linkage comes from the declaration in MetalFGSynchronizer.h
+
+static NSString *MFGThermalStateName(NSProcessInfoThermalState state) {
+    switch (state) {
+        case NSProcessInfoThermalStateNominal: return @"Nominal";
+        case NSProcessInfoThermalStateFair: return @"Fair";
+        case NSProcessInfoThermalStateSerious: return @"Serious";
+        case NSProcessInfoThermalStateCritical: return @"Critical";
+    }
+    return @"?";
+}
+
 // MetalFG-owned output layer, attached as a sublayer on top of the game's CAMetalLayer.
 // S and N are presented into this layer's own swapchain, so the game's 3-drawable swapchain
 // is only used for rendering. ("Overlay" in the class name makes the Tweak.xm hooks ignore it.)
@@ -43,6 +55,17 @@
     MetalFGOverlayMetalLayer *_outputLayer;
     __weak CAMetalLayer *_outputHostLayer;
     BOOL _outputAttachPending;
+    
+    // Thermal research diagnostics, reset every 1s HUD window. Guarded by _syncLock.
+    double _diagWaitMaxMs;       // Longest block inside [outputLayer nextDrawable]
+    double _diagLagMaxMs;        // Longest "game frame done -> present queue starts on it"
+    unsigned _diagSkippedN;      // N frames skipped by the catch-up guard
+    double _diagGameGapMaxMs;    // Longest gap between two game frames
+    unsigned _diagGameHitches;   // Game frame gaps > 20ms
+    // Display link only (sync thread, no lock)
+    double _diagTickPeriodSum;
+    unsigned _diagTickCount;
+    CFTimeInterval _sessionStartTime;
 }
 
 @end
@@ -310,6 +333,7 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
         _nativeFrameCount = 0;
         _syntheticFrameCount = 0;
         _lastStatsLogTime = CACurrentMediaTime();
+        _sessionStartTime = _lastStatsLogTime;
         _debugTint = NO;
         
         [self loadPreferences];
@@ -323,8 +347,20 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
                                                  selector:@selector(handleAppDidBecomeActive)
                                                      name:UIApplicationDidBecomeActiveNotification
                                                    object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(handleThermalStateChange)
+                                                     name:NSProcessInfoThermalStateDidChangeNotification
+                                                   object:nil];
     }
     return self;
+}
+
+- (void)handleThermalStateChange {
+    CFTimeInterval elapsed = CACurrentMediaTime() - _sessionStartTime;
+    NSLog(@"[MetalFG][Thermal] State -> %@ at %d:%02d (system max %ld FPS, FG %@)",
+          MFGThermalStateName([NSProcessInfo processInfo].thermalState),
+          (int)(elapsed / 60.0), (int)fmod(elapsed, 60.0),
+          (long)MetalFGSystemMaxFPS, _isEnabled ? @"ON" : @"OFF");
 }
 
 - (void)dealloc {
@@ -446,6 +482,11 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
     }
     _lastNativeFrameTime = now;
     _nativeFrameCount++;
+    if (interval > 0.005 && interval < 0.200) {
+        double gapMs = interval * 1000.0;
+        if (gapMs > _diagGameGapMaxMs) _diagGameGapMaxMs = gapMs;
+        if (gapMs > 20.0) _diagGameHitches++;
+    }
     if (drawable.layer && drawable.layer != _activeLayer) {
         _activeLayer = drawable.layer;
     }
@@ -464,6 +505,7 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
         _queuedGameFrames.fetch_add(1);
         dispatch_async(_presentQueue, ^{
             @autoreleasepool {
+                double lagMs = (CACurrentMediaTime() - now) * 1000.0;
                 // SMFG 1.3 Major Stall Guard: Reset frame history only across true >125ms pauses/scene cuts
                 // (done on the present queue so it stays ordered with frames already queued)
                 if (isMajorStall) {
@@ -471,6 +513,12 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
                 }
                 // A newer game frame is already waiting: skip this frame's N so latency can't build up
                 BOOL catchUp = (self->_queuedGameFrames.fetch_sub(1) - 1) > 0;
+                
+                os_unfair_lock_lock(&self->_syncLock);
+                if (lagMs > self->_diagLagMaxMs) self->_diagLagMaxMs = lagMs;
+                if (catchUp) self->_diagSkippedN++;
+                os_unfair_lock_unlock(&self->_syncLock);
+                
                 [self presentGameDrawable:drawable warper:currentWarper catchUp:catchUp];
             }
         });
@@ -492,7 +540,9 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
         return;
     }
     
+    CFTimeInterval waitStart = CACurrentMediaTime();
     id<CAMetalDrawable> synthDrawable = [outputLayer nextDrawable];
+    [self recordDrawableWaitSince:waitStart];
     if (!synthDrawable) return;
     
     uint64_t frameSerial = 0;
@@ -505,9 +555,18 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
     
     if (catchUp) return;
     
+    waitStart = CACurrentMediaTime();
     id<CAMetalDrawable> nativeDrawable = [outputLayer nextDrawable];
+    [self recordDrawableWaitSince:waitStart];
     if (!nativeDrawable) return;
     [warper presentCachedNativeFrameWithSerial:frameSerial toDrawable:nativeDrawable];
+}
+
+- (void)recordDrawableWaitSince:(CFTimeInterval)start {
+    double ms = (CACurrentMediaTime() - start) * 1000.0;
+    os_unfair_lock_lock(&_syncLock);
+    if (ms > _diagWaitMaxMs) _diagWaitMaxMs = ms;
+    os_unfair_lock_unlock(&_syncLock);
 }
 
 - (void)notifyNativeFramePresented:(id<MTLTexture>)texture
@@ -546,6 +605,13 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
     @autoreleasepool {
         if (_isBackgrounded) return;
         
+        // Refresh period the system actually grants this display link (drops to ~16.7ms if capped at 60Hz)
+        CFTimeInterval tickPeriod = link.targetTimestamp - link.timestamp;
+        if (tickPeriod > 0.004 && tickPeriod < 0.050) {
+            _diagTickPeriodSum += tickPeriod;
+            _diagTickCount++;
+        }
+        
         // Periodic FPS logging & On-Screen Overlay update (every 1.0s, evaluated on display link tick)
         CFTimeInterval statsNow = CACurrentMediaTime();
         if (statsNow - _lastStatsLogTime >= 1.0) {
@@ -557,13 +623,64 @@ static NSString * const kCurrentPrefsSchema = @"2.3.0";
             _nativeFrameCount = 0;
             _syntheticFrameCount = 0;
             _lastStatsLogTime = statsNow;
+            double waitMaxMs = _diagWaitMaxMs;
+            double lagMaxMs = _diagLagMaxMs;
+            unsigned skippedN = _diagSkippedN;
+            double gameGapMaxMs = _diagGameGapMaxMs;
+            unsigned gameHitches = _diagGameHitches;
+            _diagWaitMaxMs = 0.0;
+            _diagLagMaxMs = 0.0;
+            _diagSkippedN = 0;
+            _diagGameGapMaxMs = 0.0;
+            _diagGameHitches = 0;
+            BOOL enabled = _isEnabled;
             os_unfair_lock_unlock(&_syncLock);
+            
+            double displayHz = _diagTickCount ? 1.0 / (_diagTickPeriodSum / _diagTickCount) : 0.0;
+            _diagTickPeriodSum = 0.0;
+            _diagTickCount = 0;
+            
+            MetalFGGpuStats gpu = {};
+            MetalFGConsumeGpuStats(&gpu);
+            
+            NSProcessInfoThermalState thermal = [NSProcessInfo processInfo].thermalState;
+            BOOL lowPower = [NSProcessInfo processInfo].isLowPowerModeEnabled;
+            NSInteger systemMaxFps = MetalFGSystemMaxFPS;
+            CFTimeInterval elapsed = statsNow - _sessionStartTime;
             
             // Update floating on-screen indicator
             [[MetalFGOverlay sharedOverlay] updateWithNativeFPS:nativeFps syntheticFPS:syntheticFps];
             
+            NSString *maxText = systemMaxFps > 0 ? [NSString stringWithFormat:@"%ld", (long)systemMaxFps] : @"?";
+            NSString *thermalLine = [NSString stringWithFormat:@"🌡 %@%@ %d:%02d │ %.0fHz max %@ │ gap %.0fms ×%u",
+                                     MFGThermalStateName(thermal), lowPower ? @" LPM" : @"",
+                                     (int)(elapsed / 60.0), (int)fmod(elapsed, 60.0),
+                                     displayHz, maxText, gameGapMaxMs, gameHitches];
+            NSString *pipelineLine = nil;
+            BOOL pipelineHealthy = YES;
+            if (enabled) {
+                pipelineLine = [NSString stringWithFormat:@"GPU S %.1f/%.1f N %.1f │ wait %.0f │ lag %.0f │ skip %u",
+                                gpu.synthAvgMs, gpu.synthMaxMs, gpu.nativeAvgMs, waitMaxMs, lagMaxMs, skippedN];
+                // Our S+N work must leave the game room inside its 16.7ms frame; waits/lag > ~1 refresh = backpressure
+                pipelineHealthy = (gpu.synthMaxMs + gpu.nativeMaxMs) < 8.0 && waitMaxMs < 9.0 && lagMaxMs < 9.0 && skippedN == 0;
+            }
+            [[MetalFGOverlay sharedOverlay] updateDiagnosticsWithThermalLine:thermalLine
+                                                                thermalLevel:(NSInteger)thermal
+                                                                pipelineLine:pipelineLine
+                                                             pipelineHealthy:pipelineHealthy];
+            
+            // Read the real system cap on the main thread (UIKit); used by the next window
+            dispatch_async(dispatch_get_main_queue(), ^{
+                (void)[[UIScreen mainScreen] maximumFramesPerSecond];
+            });
+            
             NSLog(@"[MetalFG] Performance: Native: %.1f FPS | Synthetic: %.1f FPS | Total: %.1f FPS",
                   nativeFps, syntheticFps, nativeFps + syntheticFps);
+            NSLog(@"[MetalFG][Thermal] t=%d:%02d state=%@ lpm=%d displayHz=%.1f sysMax=%ld | gameGapMax=%.1fms hitches=%u | FG=%d gpuS avg=%.2f max=%.2f (n=%u) gpuN avg=%.2f max=%.2f | waitMax=%.1fms lagMax=%.1fms skipN=%u",
+                  (int)(elapsed / 60.0), (int)fmod(elapsed, 60.0), MFGThermalStateName(thermal), lowPower,
+                  displayHz, (long)systemMaxFps, gameGapMaxMs, gameHitches, enabled,
+                  gpu.synthAvgMs, gpu.synthMaxMs, gpu.synthCount, gpu.nativeAvgMs, gpu.nativeMaxMs,
+                  waitMaxMs, lagMaxMs, skippedN);
         }
         // Ground Truth Frame N is now presented from _presentQueue right after S_{N-0.5};
         // this tick only drives stats and keeps the 120Hz ProMotion range requested.
